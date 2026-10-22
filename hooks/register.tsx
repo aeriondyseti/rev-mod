@@ -163,7 +163,10 @@ const persist = async ($: $, list: RevReview[]) => {
 const adoptRepo = async ($: $, repo: string) => {
   await update($, repoRoot, () => repo)
   const stored = await $.store.get(storeKey(repo))
-  await update($, reviews, () => (Array.isArray(stored) ? (stored as RevReview[]) : []))
+  // Before 0.1.0 kept every repository in one list: take this one's part of it.
+  const legacy = stored === undefined ? await $.store.get('reviews') : undefined
+  const list = Array.isArray(stored) ? stored : Array.isArray(legacy) ? legacy : []
+  await update($, reviews, () => (list as RevReview[]).filter(one => one.repo === repo))
 }
 
 const refreshStatus = async ($: $) => {
@@ -650,6 +653,9 @@ export const register: Register = (on, rawOptions) => {
       const paused = await $.store.get('isPaused')
       await update($, isPaused, () => paused === true)
     }
+
+    // State an earlier version of this mod left holds other repositories' too.
+    await update($, reviews, list => list.filter(one => one.repo === repo))
 
     // What a reload cut off: a dispute's answer, a fix prompt not yet taken,
     // a review halfway through.
