@@ -10,10 +10,11 @@ import {
   countFindings,
   disputePrompt,
   fixPrompt,
+  parseDispute,
   parseVerdict,
   reminderText,
 } from './prompts'
-import { mayCommit } from './shell'
+import { isAuthored, mayCommit } from './shell'
 
 type $ = EngineInterface
 
@@ -21,6 +22,8 @@ const PANE = 'rev'
 const REVIEWER = 'rev:reviewer'
 const KEPT = 300
 
+// The session's state holds the reviews of the session's own repository; each
+// repository's list is stored apart, under its root.
 const reviews = atom({ plugin: 'rev', key: 'reviews' } as const, [] as RevReview[])
 const selected = atom({ plugin: 'rev', key: 'selected' } as const, null as number | null)
 const repoRoot = atom({ plugin: 'rev', key: 'repo' } as const, null as string | null)
@@ -28,6 +31,11 @@ const isPaused = atom({ plugin: 'rev', key: 'isPaused' } as const, false)
 const showClosed = atom({ plugin: 'rev', key: 'showClosed' } as const, false)
 const refining = atom({ plugin: 'rev', key: 'refine' } as const, null as RevRefine | null)
 const disputing = atom({ plugin: 'rev', key: 'disputing' } as const, null as number | null)
+
+// The refine run moves only by compare-and-set on its version, so two callers
+// that see the same phase (two reviews of a round finishing together) cannot
+// both advance it.
+const REFINE = { plugin: 'rev', key: 'refine' } as const
 
 type Options = {
   reviewer: RevReviewer
@@ -57,10 +65,17 @@ const readOptions = (raw: Record<string, unknown>): Options => ({
 // The options as /config last set them; register reads them at each load.
 let options: Options = readOptions({})
 
-// A reviewer subagent's final answer, by its agent id. A reload drops these;
-// session.start then queues the reviews that were running again.
-const answers = new Map<string, (text: string) => void>()
+// How a reviewer subagent's run ended, by its agent id: `waiting` holds the
+// reviews that wait on one, `early` the runs that ended before anyone waited.
+// A reload drops both; session.start then queues the running reviews again.
+type Answer = { text: string; reason: string }
+const waiting = new Map<string, { resolve: (text: string) => void; reject: (error: Error) => void }>()
+const early = new Map<string, Answer>()
 let isDraining = false
+
+// A shell call run in the background ends after its tool call returns: the
+// commits it makes are collected when the turn ends.
+let pending: { repo: string; since: number | undefined } | undefined
 
 // Git
 
@@ -78,7 +93,14 @@ const findRepo = async ($: $) => {
   return root === '' ? null : root
 }
 
-const headOf = async ($: $, repo: string) => (await git($, repo, ['rev-parse', 'HEAD']))?.trim()
+// How many entries HEAD's reflog holds; undefined where git cannot say (no
+// commit yet, a lock, no reflog).
+const reflogLength = async ($: $, repo: string) => {
+  const out = await git($, repo, ['rev-list', '--walk-reflogs', '--count', 'HEAD'])
+  const count = out === undefined ? Number.NaN : Number(out.trim())
+
+  return Number.isInteger(count) ? count : undefined
+}
 
 const guidelinesFor = async ($: $, repo: string) => {
   const parts = [options.guidelines.trim()]
@@ -113,13 +135,42 @@ const commitContext = async ($: $, review: RevReview, guidelines: string) => {
 
 // State, persisted
 
+const storeKey = (repo: string) => `reviews:${repo}`
+
+// What is stored is held to a size, so the store's 4 MiB holds every list.
+const forStore = (review: RevReview): RevReview => ({
+  ...review,
+  findings: review.findings !== undefined && review.findings.length > 20_000 ? `${review.findings.slice(0, 20_000)}\n\n[cut]` : review.findings,
+  comments: review.comments.map(one => (one.text.length > 5_000 ? { ...one, text: `${one.text.slice(0, 5_000)} [cut]` } : one)),
+})
+
+const persist = async ($: $, list: RevReview[]) => {
+  const repo = await read($, repoRoot)
+
+  if (repo === null) {
+    return
+  }
+
+  try {
+    await $.store.set(storeKey(repo), list.slice(-KEPT).map(forStore))
+  } catch (error) {
+    $.ui.log(`rev: the reviews were not saved: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+// The session found its repository (at start, or at its first commit): its
+// stored reviews become the session's.
+const adoptRepo = async ($: $, repo: string) => {
+  await update($, repoRoot, () => repo)
+  const stored = await $.store.get(storeKey(repo))
+  await update($, reviews, () => (Array.isArray(stored) ? (stored as RevReview[]) : []))
+}
+
 const refreshStatus = async ($: $) => {
   const list = await read($, reviews)
-  const repo = await read($, repoRoot)
-  const mine = list.filter(one => repo === null || one.repo === repo)
-  const running = mine.filter(one => one.status === 'running').length
-  const queued = mine.filter(one => one.status === 'queued').length
-  const failing = mine.filter(one => one.status === 'done' && one.verdict !== 'pass' && !one.isClosed).length
+  const running = list.filter(one => one.status === 'running').length
+  const queued = list.filter(one => one.status === 'queued').length
+  const failing = list.filter(isFailing).length
   const refine = await read($, refining)
   const parts = [
     (await read($, isPaused)) ? 'paused' : '',
@@ -134,7 +185,7 @@ const refreshStatus = async ($: $) => {
 
 const editAll = async ($: $, change: (list: RevReview[]) => RevReview[]) => {
   const list = await update($, reviews, change)
-  await $.store.set('reviews', list.slice(-KEPT))
+  await persist($, list)
   await refreshStatus($)
 
   return list
@@ -145,10 +196,8 @@ const editOne = async ($: $, id: number, change: (review: RevReview) => RevRevie
     one => one.id === id,
   )
 
-const setRefine = async ($: $, refine: RevRefine | null) => {
-  await update($, refining, () => refine)
-  await refreshStatus($)
-}
+const isFailing = (review: RevReview) =>
+  review.status === 'done' && review.verdict !== 'pass' && !review.isClosed
 
 // The reviewer
 
@@ -173,6 +222,18 @@ const askModel = async ($: $, system: string, prompt: string) => {
   return reply.text
 }
 
+// A run that was cut short (interrupted, refused, an API error) or said
+// nothing is no review.
+const settleAnswer = (answer: Answer, resolve: (text: string) => void, reject: (error: Error) => void) => {
+  if (answer.reason !== 'answer') {
+    reject(new Error(`the reviewer agent stopped (${answer.reason})`))
+  } else if (answer.text.trim() === '') {
+    reject(new Error('the reviewer agent gave an empty answer'))
+  } else {
+    resolve(answer.text)
+  }
+}
+
 const askAgent = async ($: $, repo: string, prompt: string, description: string) => {
   const started = await $.agent.spawn({ subagentType: REVIEWER, prompt, description, cwd: repo })
 
@@ -183,9 +244,18 @@ const askAgent = async ($: $, repo: string, prompt: string, description: string)
   const agentId = started.agentId
 
   return new Promise<string>((resolve, reject) => {
-    answers.set(agentId, resolve)
+    const ended = early.get(agentId)
+
+    if (ended !== undefined) {
+      early.delete(agentId)
+      settleAnswer(ended, resolve, reject)
+
+      return
+    }
+
+    waiting.set(agentId, { resolve, reject })
     $.clock.after(20 * 60_000, () => {
-      if (answers.delete(agentId)) {
+      if (waiting.delete(agentId)) {
         reject(new Error('the reviewer agent gave no answer in 20 minutes'))
       }
     })
@@ -194,10 +264,10 @@ const askAgent = async ($: $, repo: string, prompt: string, description: string)
 
 const runReview = async ($: $, job: RevReview) => {
   const short = job.sha.slice(0, 7)
-  await editOne($, job.id, one => ({ ...one, status: 'running', reviewer: options.reviewer, error: undefined }))
 
   let done: RevReview | undefined
   try {
+    await editOne($, job.id, one => ({ ...one, status: 'running', reviewer: options.reviewer, error: undefined }))
     const context = await commitContext($, job, await guidelinesFor($, job.repo))
     const text =
       options.reviewer === 'agent'
@@ -217,12 +287,12 @@ const runReview = async ($: $, job: RevReview) => {
   }
 
   if (done !== undefined) {
-    await announce($, done)
+    announce($, done)
     await advanceRefine($)
   }
 }
 
-const announce = async ($: $, review: RevReview) => {
+const announce = ($: $, review: RevReview) => {
   const head = `rev #${review.id} ${review.sha.slice(0, 7)}`
 
   if (review.status === 'error') {
@@ -284,7 +354,7 @@ const enqueue = async ($: $, repo: string, commits: { sha: string; subject: stri
   await editAll($, list => {
     let id = list.reduce((top, one) => Math.max(top, one.id), 0)
     const added: RevReview[] = commits
-      .filter(commit => !list.some(one => one.repo === repo && one.sha === commit.sha))
+      .filter(commit => !list.some(one => one.sha === commit.sha))
       .map(commit => ({
         id: (id += 1),
         repo,
@@ -308,25 +378,34 @@ const enqueue = async ($: $, repo: string, commits: { sha: string; subject: stri
   kick($)
 }
 
-// After a shell command that may have committed: queue what is new on HEAD.
-const collect = async ($: $, repo: string, before: string | undefined) => {
-  const after = await headOf($, repo)
+// After a shell call that may have committed: queue the commits its new HEAD
+// reflog entries authored. A checkout, pull, merge or reset moves HEAD too, and
+// brings in no commit of Claude's; the reflog says which entry is which.
+const collect = async ($: $, repo: string, since: number | undefined) => {
+  const length = await reflogLength($, repo)
 
-  if (after === undefined || after === before) {
+  if (length === undefined) {
     return
   }
 
-  const range = before === undefined ? [after] : [`${before}..${after}`]
-  const log = await git($, repo, ['log', '--no-merges', '--max-count=5', '--format=%H%x1f%s', ...range])
+  // With no count from before, only a young repository's first commits are
+  // taken: past that, the entries could be anyone's history.
+  const fresh = since === undefined ? (length <= 5 ? length : 0) : length - since
+
+  if (fresh <= 0) {
+    return
+  }
+
+  const log = await git($, repo, ['log', '-g', `-n${Math.min(fresh, 20)}`, '--format=%H%x1f%gs%x1f%s', 'HEAD'])
+  const seen = new Set<string>()
   const commits = (log ?? '')
     .split('\n')
-    .filter(line => line.includes('\x1f'))
-    .map(line => {
-      const [sha = '', subject = ''] = line.split('\x1f')
-
-      return { sha: sha.trim(), subject: subject.trim() }
-    })
+    .map(line => line.split('\x1f').map(part => part.trim()))
+    .filter(([sha = '', entry = '']) => sha !== '' && isAuthored(entry))
+    .map(([sha = '', , subject = '']) => ({ sha, subject }))
+    .filter(commit => !seen.has(commit.sha) && seen.add(commit.sha) !== undefined)
     .reverse()
+    .slice(-5)
 
   if (commits.length > 0) {
     await enqueue($, repo, commits)
@@ -335,33 +414,78 @@ const collect = async ($: $, repo: string, before: string | undefined) => {
 
 // Refine: fix, review the fix, fix again, until a round passes
 
-const startRound = async ($: $, review: RevReview, rootId: number, round: number) => {
-  await setRefine($, { rootId, round, max: options.refineMax, phase: 'submitting' })
+// Moves the run from one state to the next only if it still stands where the
+// caller saw it.
+const moveRefine = async ($: $, from: (refine: RevRefine) => boolean, to: RevRefine | null) => {
+  const held = await $.state.get(REFINE)
+
+  if (held.value === undefined || held.value === null || !from(held.value)) {
+    return false
+  }
+
+  const { isSet } = await $.state.set(REFINE, to, { ifVersion: held.version })
+  if (isSet) {
+    await refreshStatus($)
+  }
+
+  return isSet
+}
+
+// Hands the round's fix prompt to the session. Never awaited by a hook: the
+// prompt waits for the session to go idle, which a hook holds up.
+const submitRound = async ($: $, review: RevReview, refine: RevRefine) => {
+  const isThisRound = (now: RevRefine) => now.rootId === refine.rootId && now.round === refine.round && now.phase === 'submitting'
   await editOne($, review.id, one => ({ ...one, isReminded: true }))
-  await $.prompt.submit({ text: fixPrompt(review, true) })
-  await update($, refining, refine =>
-    refine !== null && refine.rootId === rootId && refine.phase === 'submitting'
-      ? { ...refine, phase: 'fixing' as const }
-      : refine,
-  )
+  const sent = await $.prompt.submit({ text: fixPrompt(review, true) })
+
+  if (sent.drop !== undefined) {
+    if (await moveRefine($, isThisRound, null)) {
+      $.ui.toast(`rev refine #${refine.rootId} stopped: the fix prompt was not taken (${sent.drop})`)
+    }
+
+    return
+  }
+
+  await moveRefine($, isThisRound, { ...refine, phase: 'fixing' })
+}
+
+// Starts a refine run on a failing review; false when one is already going.
+const startRefine = async ($: $, review: RevReview) => {
+  const held = await $.state.get(REFINE)
+
+  if (held.value !== undefined && held.value !== null) {
+    return false
+  }
+
+  const refine: RevRefine = { rootId: review.id, round: 1, max: options.refineMax, phase: 'submitting' }
+  const { isSet } = await $.state.set(REFINE, refine, { ifVersion: held.version })
+
+  if (isSet) {
+    await refreshStatus($)
+    settleQuietly($, submitRound($, review, refine), 'refine could not start')
+  }
+
+  return isSet
+}
+
+const stopRefine = async ($: $) => {
+  const refine = await read($, refining)
+
+  return refine !== null && (await moveRefine($, now => now.rootId === refine.rootId, null))
+    ? refine
+    : undefined
 }
 
 const advanceRefine = async ($: $) => {
-  const refine = await read($, refining)
+  const held = await $.state.get(REFINE)
+  const refine = held.value
 
-  if (refine === null || refine.phase !== 'reviewing') {
+  if (refine === undefined || refine === null || refine.phase !== 'reviewing') {
     return
   }
 
   const list = await read($, reviews)
   const round = list.filter(one => one.refineOf === refine.rootId && one.refineRound === refine.round)
-
-  if (round.length === 0) {
-    await setRefine($, null)
-    $.ui.toast(`rev refine #${refine.rootId} stopped: round ${refine.round} made no commit`)
-
-    return
-  }
 
   if (round.some(one => one.status === 'queued' || one.status === 'running')) {
     return
@@ -369,28 +493,43 @@ const advanceRefine = async ($: $) => {
 
   const broken = round.find(one => one.status === 'error')
   const failing = round.filter(one => one.verdict !== 'pass').at(-1)
+  const next: RevRefine | null =
+    round.length > 0 && broken === undefined && failing !== undefined && refine.round < refine.max
+      ? { ...refine, round: refine.round + 1, phase: 'submitting' }
+      : null
+  const { isSet } = await $.state.set(REFINE, next, { ifVersion: held.version })
 
-  if (broken !== undefined) {
-    await setRefine($, null)
+  if (!isSet) {
+    return
+  }
+
+  await refreshStatus($)
+
+  if (round.length === 0) {
+    $.ui.toast(`rev refine #${refine.rootId} stopped: round ${refine.round} made no commit`)
+  } else if (broken !== undefined) {
     $.ui.toast(`rev refine #${refine.rootId} stopped: review #${broken.id} failed to run`)
   } else if (failing === undefined) {
     const chain = new Set([refine.rootId, ...list.filter(one => one.refineOf === refine.rootId).map(one => one.id)])
     await editAll($, all => all.map(one => (chain.has(one.id) && one.verdict !== 'pass' ? { ...one, isClosed: true } : one)))
-    await setRefine($, null)
     $.ui.toast(`rev refine #${refine.rootId} passed after ${refine.round} round${refine.round === 1 ? '' : 's'}`)
-  } else if (refine.round >= refine.max) {
-    await setRefine($, null)
+  } else if (next === null) {
     $.ui.toast(`rev refine #${refine.rootId} stopped after ${refine.max} rounds; #${failing.id} still fails`)
   } else {
-    await startRound($, failing, refine.rootId, refine.round + 1)
+    settleQuietly($, submitRound($, failing, next), 'the next refine round could not start')
   }
 }
 
 // Acting on a review
 
+// Not awaited by a hook either, for the reason submitRound gives.
 const fix = async ($: $, review: RevReview) => {
   await editOne($, review.id, one => ({ ...one, isReminded: true }))
-  await $.prompt.submit({ text: fixPrompt(review, false) })
+  const sent = await $.prompt.submit({ text: fixPrompt(review, false) })
+
+  if (sent.drop !== undefined) {
+    $.ui.toast(`rev #${review.id}: the fix prompt was not taken (${sent.drop})`)
+  }
 }
 
 const dispute = async ($: $, review: RevReview, text: string) => {
@@ -411,15 +550,17 @@ const dispute = async ($: $, review: RevReview, text: string) => {
       options.reviewer === 'agent'
         ? await askAgent($, review.repo, disputePrompt(withComment, context), `rev dispute #${review.id}`)
         : await askModel($, MODEL_SYSTEM, disputePrompt(withComment, context))
-    const isNowPassing = /^\s*\**VERDICT:?\**\s*PASS\b/im.test(answer)
-    const reply = answer.replace(/^\s*\**VERDICT:?\**\s*PASS\b.*$/im, '').trim()
+    const { isPassing, reply } = parseDispute(answer)
     const now = await $.clock.now()
-    await editOne($, review.id, one => ({
+    // A rerun meanwhile replaced the findings disputed: the answer is kept as a
+    // comment, and the verdict is the rerun's.
+    const isSameReview = (one: RevReview) => one.status === 'done' && one.findings === withComment.findings
+    const after = await editOne($, review.id, one => ({
       ...one,
       comments: [...one.comments, { at: now, by: 'reviewer', text: reply }],
-      verdict: isNowPassing ? 'pass' : one.verdict,
+      verdict: isPassing && isSameReview(one) ? 'pass' : one.verdict,
     }))
-    $.ui.toast(`rev #${review.id}: the reviewer answered${isNowPassing ? '; the review now passes' : ''}`)
+    $.ui.toast(`rev #${review.id}: the reviewer answered${after?.verdict === 'pass' && isPassing ? '; the review now passes' : ''}`)
   } catch (error) {
     $.ui.toast(`rev #${review.id}: the reviewer could not answer: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
@@ -450,9 +591,6 @@ const setPaused = async ($: $, paused: boolean) => {
   await refreshStatus($)
 }
 
-const isFailing = (review: RevReview) =>
-  review.status === 'done' && review.verdict !== 'pass' && !review.isClosed
-
 // The review an id names, else the one selected, else the newest failing.
 const target = async ($: $, id: number | undefined) => {
   const list = await read($, reviews)
@@ -462,13 +600,11 @@ const target = async ($: $, id: number | undefined) => {
   }
 
   const chosen = await read($, selected)
-  const repo = await read($, repoRoot)
 
-  return (
-    list.find(one => one.id === chosen) ??
-    list.filter(one => (repo === null || one.repo === repo) && isFailing(one)).at(-1)
-  )
+  return list.find(one => one.id === chosen) ?? list.filter(isFailing).at(-1)
 }
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 export const register: Register = (on, rawOptions) => {
   options = readOptions(rawOptions as Record<string, unknown>)
@@ -479,7 +615,7 @@ export const register: Register = (on, rawOptions) => {
     await $.command.register({
       name: 'rev',
       description: 'Code review of the commits Claude makes: open the pane, or fix, refine, dispute, close, rerun, pause',
-      argumentHint: '[list] [fix|refine|close|reopen|rerun|show <id>] [dispute <id> <text>] [pause|resume]',
+      argumentHint: '[list] [show|fix|refine|close|reopen|rerun <id>] [dispute <id> <text>] [stop|pause|resume]',
     })
 
     try {
@@ -495,21 +631,33 @@ export const register: Register = (on, rawOptions) => {
         maxTurns: 40,
       })
     } catch (error) {
-      $.ui.log(`rev: the reviewer agent type was not registered: ${error instanceof Error ? error.message : String(error)}`)
+      $.ui.log(`rev: the reviewer agent type was not registered: ${errorText(error)}`)
     }
 
+    const repo = await findRepo($)
     const held = await $.state.get({ plugin: 'rev', key: 'reviews' })
-    if (held.version === 0) {
-      const stored = await $.store.get('reviews')
-      await update($, reviews, () => (Array.isArray(stored) ? (stored as RevReview[]) : []))
+
+    // A reload keeps the session's state; a new session, or a repository the
+    // state is not of, starts from what is stored.
+    if (held.version === 0 || (await read($, repoRoot)) !== repo) {
+      if (repo === null) {
+        await update($, repoRoot, () => null)
+        await update($, reviews, () => [])
+      } else {
+        await adoptRepo($, repo)
+      }
+
       const paused = await $.store.get('isPaused')
       await update($, isPaused, () => paused === true)
     }
 
-    const repo = await findRepo($)
-    await update($, repoRoot, () => repo)
+    // What a reload cut off: a dispute's answer, a fix prompt not yet taken,
+    // a review halfway through.
+    await update($, disputing, () => null)
+    if (await moveRefine($, now => now.phase === 'submitting', null)) {
+      $.ui.log('rev: a refine run waiting to send its fix prompt was stopped by a reload.')
+    }
 
-    // A review left running belonged to the code before a reload or restart.
     await editAll($, list => list.map(one => (one.status === 'running' ? { ...one, status: 'queued' } : one)))
     kick($)
 
@@ -517,31 +665,34 @@ export const register: Register = (on, rawOptions) => {
   })
 
   // Claude's commits: a shell call that may commit is watched across its run,
-  // and what it added to HEAD is queued for review. The reviewer subagent's own
-  // calls never reach this hook: the engine raises them under this mod's origin.
+  // and the commits it authored are queued for review. The reviewer subagent's
+  // own calls never reach this hook: the engine raises them under this mod's
+  // origin.
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     const command = 'command' in e && typeof e.command === 'string' ? e.command : undefined
 
-    if ((tool !== 'Bash' && tool !== 'PowerShell') || command === undefined || !mayCommit(command)) {
+    if ((tool !== 'Bash' && tool !== 'PowerShell') || command === undefined || !mayCommit(command) || (await read($, isPaused))) {
       return next(e)
     }
 
     const repo = (await read($, repoRoot)) ?? (await findRepo($))
-    const before = repo === null ? undefined : await headOf($, repo)
+    const since = repo === null ? undefined : await reflogLength($, repo)
     const ran = await next(e)
+    const found = repo ?? (await findRepo($))
 
-    if (await read($, isPaused)) {
+    if (found === null) {
       return ran
     }
 
-    const found = repo ?? (await findRepo($))
-    if (found !== null) {
-      if (repo === null) {
-        await update($, repoRoot, () => found)
-      }
+    if ((await read($, repoRoot)) === null) {
+      await adoptRepo($, found)
+    }
 
-      await collect($, found, before)
+    if ('run_in_background' in e && e.run_in_background === true) {
+      pending = pending ?? { repo: found, since }
+    } else {
+      await collect($, found, since)
     }
 
     return ran
@@ -552,38 +703,65 @@ export const register: Register = (on, rawOptions) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) {
-      const resolve = answers.get(e.agentId)
-      if (resolve !== undefined) {
-        answers.delete(e.agentId)
-        resolve(e.answer)
+      const answer: Answer = { text: e.answer, reason: e.isAborted ? 'aborted' : e.reason }
+      const waiter = waiting.get(e.agentId)
+
+      if (waiter !== undefined) {
+        waiting.delete(e.agentId)
+        settleAnswer(answer, waiter.resolve, waiter.reject)
+      } else {
+        early.set(e.agentId, answer)
+        for (const old of early.keys()) {
+          if (early.size <= 20) {
+            break
+          }
+          early.delete(old)
+        }
       }
 
       return next(e)
     }
 
+    if (pending !== undefined) {
+      const { repo, since } = pending
+      pending = undefined
+      await collect($, repo, since)
+    }
+
+    // The fix turn ended: its commits make up the round, unless the person
+    // interrupted it. What comes next may submit a prompt, so it runs past
+    // this hook.
     const refine = await read($, refining)
     if (refine !== null && refine.phase === 'fixing') {
-      await setRefine($, { ...refine, phase: 'reviewing' })
-      await advanceRefine($)
+      const isFixTurn = (now: RevRefine) => now.rootId === refine.rootId && now.round === refine.round && now.phase === 'fixing'
+
+      if (e.isAborted) {
+        if (await moveRefine($, isFixTurn, null)) {
+          $.ui.toast(`rev refine #${refine.rootId} stopped: its fix turn was interrupted`)
+        }
+      } else if (await moveRefine($, isFixTurn, { ...refine, phase: 'reviewing' })) {
+        $.clock.after(1, () => {
+          settleQuietly($, advanceRefine($), 'refine stopped')
+        })
+      }
     }
 
     return next(e)
   })
 
-  // Failed reviews nobody addressed ride along with the person's next prompt.
+  // Failed reviews nobody addressed ride along with the person's next prompt,
+  // whatever surface they type it on.
   on('prompt.submit', async ($, e, next) => {
-    if (!options.remind || e.origin.kind !== 'composer' || e.command !== undefined) {
+    const kind = e.origin.kind
+    const isPerson = kind === 'composer' || kind === 'sdk' || kind === 'bridge'
+
+    if (!options.remind || !isPerson || e.command !== undefined) {
       return next(e)
     }
 
-    const repo = await read($, repoRoot)
     const refine = await read($, refining)
     const due = (await read($, reviews)).filter(
-      one =>
-        (repo === null || one.repo === repo) &&
-        isFailing(one) &&
-        !one.isReminded &&
-        (refine === null || one.refineOf !== refine.rootId),
+      one => isFailing(one) && !one.isReminded && (refine === null || one.refineOf !== refine.rootId),
     )
 
     if (due.length === 0) {
@@ -615,9 +793,14 @@ export const register: Register = (on, rawOptions) => {
       return { text: verb === 'pause' ? 'rev paused: new commits are not reviewed.' : 'rev resumed: new commits are reviewed.' }
     }
 
+    if (verb === 'stop' || (verb === 'refine' && words === 'stop')) {
+      const stopped = await stopRefine($)
+
+      return { text: stopped === undefined ? 'rev: no refine run is going.' : `rev: refine #${stopped.rootId} stopped.` }
+    }
+
     if (verb === 'list') {
-      const repo = await read($, repoRoot)
-      const mine = (await read($, reviews)).filter(one => repo === null || one.repo === repo).slice(-15).reverse()
+      const mine = (await read($, reviews)).slice(-15).reverse()
 
       return {
         text:
@@ -634,6 +817,8 @@ export const register: Register = (on, rawOptions) => {
       return { text: id === undefined ? 'rev: no review is selected or failing.' : `rev: there is no review #${id}.` }
     }
 
+    const isBusy = review.status === 'queued' || review.status === 'running'
+
     switch (verb) {
       case 'show':
         await update($, selected, () => review.id)
@@ -641,11 +826,11 @@ export const register: Register = (on, rawOptions) => {
 
         return { text: describe(review) }
       case 'fix':
-        if (review.status !== 'done') {
-          return { text: `rev: review #${review.id} has no findings yet.` }
+        if (!isFailing(review)) {
+          return { text: `rev: review #${review.id} is not an open failing review.` }
         }
 
-        await fix($, review)
+        settleQuietly($, fix($, review), 'the findings could not be sent')
 
         return { text: `rev: sent review #${review.id}'s findings to Claude.` }
       case 'refine':
@@ -653,11 +838,9 @@ export const register: Register = (on, rawOptions) => {
           return { text: `rev: review #${review.id} is not an open failing review.` }
         }
 
-        if ((await read($, refining)) !== null) {
-          return { text: 'rev: a refine run is already going.' }
+        if (!(await startRefine($, review))) {
+          return { text: 'rev: a refine run is already going (/rev stop ends it).' }
         }
-
-        settleQuietly($, startRound($, review, review.id, 1), 'refine could not start')
 
         return { text: `rev: refining review #${review.id}, up to ${options.refineMax} rounds.` }
       case 'close':
@@ -666,6 +849,10 @@ export const register: Register = (on, rawOptions) => {
 
         return { text: `rev: review #${review.id} ${verb === 'close' ? 'closed' : 'reopened'}.` }
       case 'rerun':
+        if (isBusy) {
+          return { text: `rev: review #${review.id} is already ${review.status}.` }
+        }
+
         await rerun($, review)
 
         return { text: `rev: review #${review.id} queued again.` }
@@ -678,13 +865,17 @@ export const register: Register = (on, rawOptions) => {
           return { text: `rev: review #${review.id} has no findings to dispute.` }
         }
 
+        if ((await read($, disputing)) !== null) {
+          return { text: 'rev: the reviewer is still answering another dispute.' }
+        }
+
         $.clock.after(1, () => {
           settleQuietly($, dispute($, review, words), 'the dispute stopped')
         })
 
         return { text: `rev: review #${review.id} disputed; the reviewer is re-assessing.` }
       default:
-        return { text: `rev: unknown action "${verb}". Try /rev, or /rev list|show|fix|refine|close|reopen|rerun|dispute|pause|resume.` }
+        return { text: `rev: unknown action "${verb}". Try /rev, or /rev list|show|fix|refine|stop|close|reopen|rerun|dispute|pause|resume.` }
     }
   })
 
@@ -703,7 +894,7 @@ export const register: Register = (on, rawOptions) => {
     const width = Math.max(30, e.props.bodyColumns)
 
     const shown = list
-      .filter(one => (repo === null || one.repo === repo) && (closedShown || !one.isClosed))
+      .filter(one => closedShown || !one.isClosed)
       .slice(-30)
       .reverse()
     const current = shown.find(one => one.id === chosen) ?? shown[0]
@@ -717,10 +908,20 @@ export const register: Register = (on, rawOptions) => {
       </Box>
     )
 
+    const refineLine = refine !== null && (
+      <Box flexDirection="row" gap={1}>
+        <Text color="warning">
+          Refining #{refine.rootId}: round {refine.round} of {refine.max} ({refine.phase})
+        </Text>
+        <Button key="stop" hotkey="s" label="Stop" onPress={() => stopRefine($)} />
+      </Box>
+    )
+
     if (current === undefined) {
       return (
         <Box flexDirection="column">
           {header}
+          {refineLine}
           <Text dimColor>No reviews yet. Each commit Claude makes is reviewed here.</Text>
         </Box>
       )
@@ -740,17 +941,13 @@ export const register: Register = (on, rawOptions) => {
     })
 
     const count = countFindings(current.findings)
-    const canAct = current.status === 'done' && !current.isClosed
-    const canFix = canAct && current.verdict !== 'pass'
+    const canFix = isFailing(current)
+    const canDispute = current.status === 'done' && !current.isClosed && busy === null
 
     return (
       <Box flexDirection="column">
         {header}
-        {refine !== null && (
-          <Text color="warning">
-            Refining #{refine.rootId}: round {refine.round} of {refine.max} ({refine.phase})
-          </Text>
-        )}
+        {refineLine}
         <Box flexDirection="column" marginTop={1}>
           {rows}
         </Box>
@@ -779,11 +976,11 @@ export const register: Register = (on, rawOptions) => {
           {busy === current.id && <Text dimColor>The reviewer is re-assessing your dispute…</Text>}
         </Box>
         <Box flexDirection="row" gap={1} marginTop={1} flexWrap="wrap">
-          {canFix && <Button key="fix" hotkey="f" variant="primary" label="Fix" onPress={() => fix($, current)} />}
+          {canFix && <Button key="fix" hotkey="f" variant="primary" label="Fix" onPress={() => settleQuietly($, fix($, current), 'the findings could not be sent')} />}
           {canFix && refine === null && (
-            <Button key="refine" hotkey="r" label="Refine" onPress={() => settleQuietly($, startRound($, current, current.id, 1), 'refine could not start')} />
+            <Button key="refine" hotkey="r" label="Refine" onPress={() => settleQuietly($, startRefine($, current), 'refine could not start')} />
           )}
-          {canAct && busy === null && (
+          {canDispute && (
             <Button
               key="dispute"
               hotkey="d"

@@ -118,13 +118,27 @@ ${reviews
   .join('\n')}
 Mention this to the user where it bears on their request. They can run /rev fix <id> to have you address one, or /rev to see the findings.`
 
+// A verdict line however a model dresses it: `VERDICT: FAIL`, `**VERDICT**: PASS`,
+// `VERDICT: **PASS**`, `## Verdict - FAIL`, with anything after the word.
+const VERDICT_LINE = /^[ \t]*(?:#+[ \t]*)?[*_]*VERDICT[*_]*[ \t]*[:\-–—]?[ \t]*[*_]*(PASS|FAIL)\b.*$/im
+
+// The same, standing alone on its line: what flips a disputed review to PASS,
+// so "VERDICT: PASS is not warranted" does not.
+const PASS_LINE = /^[ \t]*(?:#+[ \t]*)?[*_]*VERDICT[*_]*[ \t]*[:\-–—]?[ \t]*[*_]*PASS[*_.]*[ \t]*$/im
+
 export const parseVerdict = (text: string) => {
-  const match = /^\s*\**VERDICT:?\**\s*(PASS|FAIL)\b/im.exec(text)
-  const verdict = match?.[1] ? (match[1].toLowerCase() as 'pass' | 'fail') : 'unclear'
-  const findings = text.replace(/^\s*\**VERDICT:?\**\s*(PASS|FAIL)\b.*$/im, '').trim()
+  const match = VERDICT_LINE.exec(text)
+  const verdict = match?.[1] ? (match[1].toUpperCase() === 'PASS' ? 'pass' : 'fail') : 'unclear'
+  const findings = text.replace(VERDICT_LINE, '').trim()
 
   return { verdict, findings } as const
 }
+
+// The reviewer's answer to a dispute: its text, and whether it now passes.
+export const parseDispute = (text: string) => ({
+  isPassing: PASS_LINE.test(text),
+  reply: text.replace(PASS_LINE, '').trim(),
+})
 
 export const countFindings = (findings: string | undefined) =>
   findings === undefined ? 0 : (findings.match(/^\s*\d+\.\s/gm) ?? []).length
