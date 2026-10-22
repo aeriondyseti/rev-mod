@@ -1,0 +1,71 @@
+{
+  "name": "rev",
+  "version": "0.1.0",
+  "description": "Continuous code review of the commits Claude makes, natively in Claude Code: a review pane, fix, refine and dispute.",
+  "author": {
+    "name": "Kevin"
+  },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "reviewer": {
+      "type": "string",
+      "title": "Reviewer",
+      "description": "model: one model call per commit with the diff. agent: a read-only subagent that can read the code around the change.",
+      "default": "model",
+      "options": [
+        "model",
+        "agent"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "title": "Reviewer model",
+      "description": "The model that reviews: an alias (haiku, sonnet, opus) or a full model id.",
+      "default": "sonnet"
+    },
+    "effort": {
+      "type": "string",
+      "title": "Reviewer effort",
+      "description": "How hard the reviewer thinks.",
+      "default": "medium",
+      "options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "guidelines": {
+      "type": "string",
+      "title": "Review guidelines",
+      "description": "Guidelines for every repository; a repo's .claude/review-guidelines.md or REVIEW_GUIDELINES.md is added after them.",
+      "default": ""
+    },
+    "refineMax": {
+      "type": "number",
+      "title": "Refine rounds",
+      "description": "The most fix-and-review rounds a refine run takes.",
+      "default": 3
+    },
+    "remind": {
+      "type": "boolean",
+      "title": "Remind Claude of failed reviews",
+      "description": "Attach failed reviews nobody addressed to your next prompt, once each.",
+      "default": true
+    },
+    "autoOpen": {
+      "type": "boolean",
+      "title": "Open the pane on new reviews",
+      "description": "Open the rev pane when a commit is queued for review.",
+      "default": true
+    },
+    "maxDiffKb": {
+      "type": "number",
+      "title": "Largest diff (KB)",
+      "description": "Diffs longer than this many thousand characters are cut before the model reviewer reads them.",
+      "default": 200
+    }
+  }
+}
