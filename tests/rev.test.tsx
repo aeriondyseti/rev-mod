@@ -3,7 +3,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
 import { countFindings, parseVerdict } from '../hooks/prompts'
-import { isReadOnlyGit, mayCommit } from '../hooks/shell'
+import { mayCommit } from '../hooks/shell'
 
 const REPO = '/work/app'
 const OLD = 'a'.repeat(40)
@@ -322,7 +322,8 @@ describe('the agent reviewer', () => {
 
     expect(spawned.length).toBe(1)
     expect(spawned[0]?.cwd).toBe(REPO)
-    expect(spawned[0]?.prompt).toContain(NEW)
+    expect(spawned[0]?.prompt).toContain('+export const div')
+    expect(spawned[0]?.prompt).toContain('surrounding code')
     expect(held.asked.length).toBe(0)
   })
 })
@@ -335,19 +336,6 @@ describe('pure parts', () => {
     expect(mayCommit('git status')).toBe(false)
     expect(mayCommit('git rebase -i main')).toBe(false)
     expect(mayCommit('echo commit')).toBe(false)
-  })
-
-  test('read-only git for the reviewer', () => {
-    expect(isReadOnlyGit('git show HEAD')).toBe(true)
-    expect(isReadOnlyGit('git -C /x --no-pager log --oneline -5')).toBe(true)
-    expect(isReadOnlyGit('git diff HEAD~1 | head -50')).toBe(true)
-    expect(isReadOnlyGit('git show HEAD > out.txt')).toBe(false)
-    expect(isReadOnlyGit('git show HEAD; rm -rf .')).toBe(false)
-    expect(isReadOnlyGit('git commit -m x')).toBe(false)
-    expect(isReadOnlyGit('git checkout main')).toBe(false)
-    expect(isReadOnlyGit('git log | xargs rm')).toBe(false)
-    expect(isReadOnlyGit('cat secrets.txt')).toBe(false)
-    expect(isReadOnlyGit('git show $(rm -rf .)')).toBe(false)
   })
 
   test('verdicts', () => {

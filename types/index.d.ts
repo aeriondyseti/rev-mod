@@ -45,7 +45,6 @@ declare module 'claude-code' {
       isPaused: boolean
       showClosed: boolean
       refine: RevRefine | null
-      reviewerAgents: string[]
       disputing: number | null
     }
   }

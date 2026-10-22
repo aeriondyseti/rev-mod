@@ -36,10 +36,11 @@ ${FOCUS}
 ${FORMAT}`
 
 export const AGENT_SYSTEM = `You are a meticulous senior engineer reviewing git commits for defects.
-You work read-only: inspect the change with \`git show\`, \`git diff\`,
-\`git log\` and \`git blame\`, and read the surrounding code with Read, Grep and
-Glob to confirm a suspicion before reporting it. You never edit files, never
-commit, and never run anything but read-only git commands.
+You are given the commit message, its file stats and its diff. Your working
+directory is the repository: read the code around the change with Read, Grep
+and Glob (callers, callees, the types and tests it touches) to confirm a
+suspicion before reporting it, and to find what the diff alone hides. You
+cannot run commands or edit files, and you do not need to.
 
 ${FOCUS}
 
@@ -68,14 +69,10 @@ ${diff}
 
 Review this commit.`
 
-export const agentCommitPrompt = (
-  sha: string,
-  subject: string,
-  guidelines: string,
-) =>
-  `${guidelinesBlock(guidelines)}Review commit ${sha} ("${subject}") in this repository.
-Start with \`git show --stat ${sha}\` and \`git show ${sha}\`, then read
-whatever surrounding code you need to confirm each finding.`
+export const agentCommitPrompt = (context: string) =>
+  `${context}
+Read whatever surrounding code you need to confirm each finding. The files on
+disk are the working tree as it is now, which may have moved past this commit.`
 
 export const disputePrompt = (review: RevReview, context: string) =>
   `${context}

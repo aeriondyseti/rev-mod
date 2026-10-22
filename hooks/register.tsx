@@ -13,7 +13,7 @@ import {
   parseVerdict,
   reminderText,
 } from './prompts'
-import { isReadOnlyGit, mayCommit } from './shell'
+import { mayCommit } from './shell'
 
 type $ = EngineInterface
 
@@ -27,7 +27,6 @@ const repoRoot = atom({ plugin: 'rev', key: 'repo' } as const, null as string | 
 const isPaused = atom({ plugin: 'rev', key: 'isPaused' } as const, false)
 const showClosed = atom({ plugin: 'rev', key: 'showClosed' } as const, false)
 const refining = atom({ plugin: 'rev', key: 'refine' } as const, null as RevRefine | null)
-const reviewerAgents = atom({ plugin: 'rev', key: 'reviewerAgents' } as const, [] as string[])
 const disputing = atom({ plugin: 'rev', key: 'disputing' } as const, null as number | null)
 
 type Options = {
@@ -182,7 +181,6 @@ const askAgent = async ($: $, repo: string, prompt: string, description: string)
   }
 
   const agentId = started.agentId
-  await update($, reviewerAgents, ids => [...ids, agentId].slice(-50))
 
   return new Promise<string>((resolve, reject) => {
     answers.set(agentId, resolve)
@@ -200,11 +198,11 @@ const runReview = async ($: $, job: RevReview) => {
 
   let done: RevReview | undefined
   try {
-    const guidelines = await guidelinesFor($, job.repo)
+    const context = await commitContext($, job, await guidelinesFor($, job.repo))
     const text =
       options.reviewer === 'agent'
-        ? await askAgent($, job.repo, agentCommitPrompt(job.sha, job.subject, guidelines), `rev review ${short}`)
-        : await askModel($, MODEL_SYSTEM, await commitContext($, job, guidelines))
+        ? await askAgent($, job.repo, agentCommitPrompt(context), `rev review ${short}`)
+        : await askModel($, MODEL_SYSTEM, context)
     const { verdict, findings } = parseVerdict(text)
     const finishedAt = await $.clock.now()
     done = await editOne($, job.id, one => ({ ...one, status: 'done', verdict, findings, finishedAt }))
@@ -408,19 +406,11 @@ const dispute = async ($: $, review: RevReview, text: string) => {
 
   await update($, disputing, () => review.id)
   try {
+    const context = await commitContext($, withComment, await guidelinesFor($, review.repo))
     const answer =
       options.reviewer === 'agent'
-        ? await askAgent(
-            $,
-            review.repo,
-            disputePrompt(withComment, `The review below is of commit ${review.sha} in this repository; inspect it with git show.`),
-            `rev dispute #${review.id}`,
-          )
-        : await askModel(
-            $,
-            MODEL_SYSTEM,
-            disputePrompt(withComment, await commitContext($, withComment, await guidelinesFor($, review.repo))),
-          )
+        ? await askAgent($, review.repo, disputePrompt(withComment, context), `rev dispute #${review.id}`)
+        : await askModel($, MODEL_SYSTEM, disputePrompt(withComment, context))
     const isNowPassing = /^\s*\**VERDICT:?\**\s*PASS\b/im.test(answer)
     const reply = answer.replace(/^\s*\**VERDICT:?\**\s*PASS\b.*$/im, '').trim()
     const now = await $.clock.now()
@@ -497,7 +487,9 @@ export const register: Register = (on, rawOptions) => {
         name: 'reviewer',
         description: 'rev\'s read-only code reviewer. Spawned by the rev mod only.',
         prompt: AGENT_SYSTEM,
-        tools: ['Read', 'Grep', 'Glob', 'Bash', 'PowerShell'],
+        // Read-only by construction: the engine raises this agent's calls under
+        // the mod's own origin, so no hook of the mod could gate a shell.
+        tools: ['Read', 'Grep', 'Glob'],
         model: options.model,
         effort: options.effort,
         maxTurns: 40,
@@ -524,25 +516,14 @@ export const register: Register = (on, rawOptions) => {
     return next(e)
   })
 
-  // One hook on every tool call: the reviewer subagent is held read-only,
-  // whatever its model tries; any other shell call that may commit is watched
-  // across its run, and what it added to HEAD is queued for review.
+  // Claude's commits: a shell call that may commit is watched across its run,
+  // and what it added to HEAD is queued for review. The reviewer subagent's own
+  // calls never reach this hook: the engine raises them under this mod's origin.
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     const command = 'command' in e && typeof e.command === 'string' ? e.command : undefined
-    const isShell = tool === 'Bash' || tool === 'PowerShell'
 
-    if (e.agentId !== undefined && (await read($, reviewerAgents)).includes(e.agentId)) {
-      const isAllowed =
-        tool === 'Read' || tool === 'Grep' || tool === 'Glob' ||
-        (isShell && command !== undefined && isReadOnlyGit(command.trim()))
-
-      return isAllowed
-        ? next(e)
-        : { deny: "rev's reviewer is read-only: Read, Grep, Glob and read-only git commands only." }
-    }
-
-    if (!isShell || command === undefined || !mayCommit(command)) {
+    if ((tool !== 'Bash' && tool !== 'PowerShell') || command === undefined || !mayCommit(command)) {
       return next(e)
     }
 
@@ -564,25 +545,6 @@ export const register: Register = (on, rawOptions) => {
     }
 
     return ran
-  }).catch(($, e, next) =>
-    next.called || e.agentId === undefined ? next(e) : { deny: 'rev: the reviewer guard failed.' },
-  )
-
-  // Its read-only calls need nobody's approval: it runs in the background.
-  on('tool.check', async ($, e, next) => {
-    if (e.agentId === undefined || !(await read($, reviewerAgents)).includes(e.agentId)) {
-      return next(e)
-    }
-
-    const input = (e.input ?? {}) as { command?: unknown }
-    const command = typeof input.command === 'string' ? input.command.trim() : ''
-    const isAllowed =
-      e.tool === 'Read' || e.tool === 'Grep' || e.tool === 'Glob' ||
-      ((e.tool === 'Bash' || e.tool === 'PowerShell') && isReadOnlyGit(command))
-
-    return isAllowed
-      ? { decision: 'allow', reason: 'rev reviewer: read-only' }
-      : { decision: 'deny', reason: 'rev\'s reviewer is read-only.' }
   }).catch(($, e, next) => next(e))
 
   // The model never sees the reviewer type; only this mod spawns it.
